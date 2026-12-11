@@ -49,6 +49,8 @@ For the easiest usage, construct and use `BackendAuthClient` on your server and 
     }
     ```
 
+On Node.js 24.7 or later, these run Node's built-in `argon2` on a worker thread so they don't block the event loop. Everywhere else they run argon2 in WebAssembly. Hashes written by one implementation verify in the other.
+
 ## Session auth
 
 ### Host / server / backend side
