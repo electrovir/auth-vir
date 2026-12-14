@@ -165,6 +165,7 @@ export async function getAuthenticatedUser(request: ClientRequest) {
             jwtParams,
             csrfHeaderNameOption: csrfOption,
             cookieName: AuthCookie.Auth,
+            isDev: false,
         })
     )?.userId;
     const user = userId ? findUserInDatabaseById(userId) : undefined;

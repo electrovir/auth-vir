@@ -26,21 +26,93 @@ export enum AuthCookie {
 }
 
 /**
- * Resolves a cookie name by appending a suffix when provided. When `cookieNameSuffix` is
- * `undefined`, the base name is returned unchanged.
+ * Which cookies get the `__Host-` prefix outside of dev. The CSRF cookie is excluded because
+ * frontends on sibling subdomains must be able to read it (see `csrfCookieOrigin` in the backend
+ * auth client).
+ */
+const isHostPrefixedCookie: Record<AuthCookie, boolean> = {
+    [AuthCookie.Auth]: true,
+    [AuthCookie.SignUp]: true,
+    [AuthCookie.Csrf]: false,
+};
+
+/**
+ * Browsers only store a cookie named with the `__Host-` prefix when it is `Secure`, has `Path=/`,
+ * and has no `Domain`, so a sibling subdomain cannot plant one. Dev skips it because dev cookies
+ * are not `Secure`. Prefixed cookies are generated without `Domain` to satisfy that rule.
+ */
+function usesHostPrefix({
+    cookieName,
+    isDev,
+}: Readonly<{
+    cookieName: AuthCookie;
+    isDev: boolean | undefined;
+}>) {
+    return isHostPrefixedCookie[cookieName] && !isDev;
+}
+
+/**
+ * Resolves the full name of an auth-vir cookie: appends `cookieNameSuffix` when provided and, for
+ * the auth and sign-up cookies outside of dev, prepends the `__Host-` prefix.
  *
  * @category Internal
+ * @example
+ *
+ * ```ts
+ * resolveCookieName({cookieName: AuthCookie.Auth, cookieNameSuffix: 'staging'}); // '__Host-auth-staging'
+ * resolveCookieName({cookieName: AuthCookie.Auth, isDev: true}); // 'auth'
+ * resolveCookieName({cookieName: AuthCookie.Csrf}); // 'auth-vir-csrf'
+ * ```
  */
-export function resolveCookieName(
-    baseCookieName: AuthCookie,
-    cookieNameSuffix?: string | undefined,
-): string {
+export function resolveCookieName({
+    cookieName,
+    cookieNameSuffix,
+    isDev,
+}: Readonly<
+    {
+        cookieName: AuthCookie;
+    } & PartialWithUndefined<{
+        cookieNameSuffix: string;
+        isDev: boolean;
+    }>
+>): string {
     return [
-        baseCookieName,
+        usesHostPrefix({
+            cookieName,
+            isDev,
+        })
+            ? `__Host-${cookieName}`
+            : cookieName,
         cookieNameSuffix,
     ]
         .filter(check.isTruthy)
         .join('-');
+}
+
+/**
+ * Reads one cookie's value out of a `Cookie` header (or `document.cookie`). Only matches at a
+ * cookie boundary, so neither a cookie whose name merely ends with `resolvedCookieName` (`oauth=`)
+ * nor a `name=value` sequence inside another cookie's value counts.
+ *
+ * @category Internal
+ */
+export function readCookieValue({
+    rawCookie,
+    resolvedCookieName,
+}: Readonly<{
+    rawCookie: string;
+    /** The full cookie name, as produced by {@link resolveCookieName}. */
+    resolvedCookieName: string;
+}>) {
+    const [
+        ,
+        value,
+    ] = safeMatch(
+        rawCookie,
+        new RegExp(String.raw`(?:^|;\s*)${escapeStringForRegExp(resolvedCookieName)}=([^;]+)`),
+    );
+
+    return value || undefined;
 }
 
 /**
@@ -51,7 +123,9 @@ export function resolveCookieName(
 export type CookieParams = {
     /**
      * The origin of the host (backend) service that cookies will be included in all requests to.
-     * This should be restricted to just your host (backend) origin for security purposes.
+     * This should be restricted to just your host (backend) origin for security purposes. Outside
+     * of dev, this is ignored for the auth and sign-up cookies: they have no `Domain`, so browsers
+     * only send them to the exact host that set them.
      *
      * @example 'https://www.example.com'
      */
@@ -82,28 +156,40 @@ export type CookieParams = {
      */
     isDev: boolean;
     /**
-     * Optional suffix appended to cookie names (e.g., `'staging'` produces `auth-staging`). When
-     * `undefined`, cookie names are unchanged. Useful for running multiple environments on the same
-     * domain without cookie collisions.
+     * Optional suffix appended to cookie names (e.g., `'staging'` produces `__Host-auth-staging`,
+     * or `auth-staging` in dev; see {@link resolveCookieName}). When `undefined`, cookie names are
+     * unchanged. Useful for running multiple environments on the same domain without cookie
+     * collisions.
      */
     cookieNameSuffix: string;
 }>;
 
 function generateSetCookie({
-    name,
+    cookieName,
     value,
     httpOnly,
     cookieConfig,
 }: {
-    name: string;
+    cookieName: AuthCookie;
     value: string;
     httpOnly: boolean;
     cookieConfig: Readonly<SelectFrom<CookieParams, {hostOrigin: true; isDev: true}>> &
-        PartialWithUndefined<SelectFrom<CookieParams, {cookieDuration: true}>>;
+        PartialWithUndefined<
+            SelectFrom<CookieParams, {cookieDuration: true; cookieNameSuffix: true}>
+        >;
 }): string {
     return generateCookie({
-        [name]: value,
-        Domain: parseUrl(cookieConfig.hostOrigin).hostname,
+        [resolveCookieName({
+            cookieName,
+            cookieNameSuffix: cookieConfig.cookieNameSuffix,
+            isDev: cookieConfig.isDev,
+        })]: value,
+        Domain: usesHostPrefix({
+            cookieName,
+            isDev: cookieConfig.isDev,
+        })
+            ? undefined
+            : parseUrl(cookieConfig.hostOrigin).hostname,
         HttpOnly: httpOnly,
         Path: '/',
         SameSite: 'Strict',
@@ -126,10 +212,7 @@ export async function generateAuthCookie(
     cookieConfig: Readonly<CookieParams>,
 ): Promise<string> {
     return generateSetCookie({
-        name: resolveCookieName(
-            cookieConfig.authCookie || AuthCookie.Auth,
-            cookieConfig.cookieNameSuffix,
-        ),
+        cookieName: cookieConfig.authCookie || AuthCookie.Auth,
         value: await createUserJwt(userJwtData, cookieConfig.jwtParams),
         httpOnly: true,
         cookieConfig,
@@ -153,7 +236,7 @@ export function generateCsrfCookie(
         PartialWithUndefined<{cookieNameSuffix: string}>,
 ): string {
     return generateSetCookie({
-        name: resolveCookieName(AuthCookie.Csrf, cookieConfig.cookieNameSuffix),
+        cookieName: AuthCookie.Csrf,
         value: csrfToken,
         httpOnly: false,
         cookieConfig: {
@@ -175,10 +258,7 @@ export function clearAuthCookie(
         PartialWithUndefined<{authCookie: AuthCookie; cookieNameSuffix: string}>,
 ) {
     return generateSetCookie({
-        name: resolveCookieName(
-            cookieConfig.authCookie || AuthCookie.Auth,
-            cookieConfig.cookieNameSuffix,
-        ),
+        cookieName: cookieConfig.authCookie || AuthCookie.Auth,
         value: 'redacted',
         httpOnly: true,
         cookieConfig: {
@@ -199,7 +279,7 @@ export function clearCsrfCookie(
         PartialWithUndefined<{cookieNameSuffix: string}>,
 ) {
     return generateSetCookie({
-        name: resolveCookieName(AuthCookie.Csrf, cookieConfig.cookieNameSuffix),
+        cookieName: AuthCookie.Csrf,
         value: 'redacted',
         httpOnly: false,
         cookieConfig: {
@@ -251,25 +331,28 @@ export async function extractCookieJwt({
     jwtParams,
     cookieName,
     cookieNameSuffix,
+    isDev,
 }: {
     rawCookie: string;
     jwtParams: Readonly<ParseJwtParams>;
     cookieName: AuthCookie;
+    /** Must match the `isDev` used to generate the cookie, since it changes the cookie's name. */
+    isDev: boolean;
 } & PartialWithUndefined<{
     cookieNameSuffix: string;
 }>): Promise<undefined | ParsedJwt<JwtUserData>> {
-    const resolvedName = resolveCookieName(cookieName, cookieNameSuffix);
-    const cookieRegExp = new RegExp(`${escapeStringForRegExp(resolvedName)}=[^;]+(?:;|$)`);
+    const rawJwt = readCookieValue({
+        rawCookie,
+        resolvedCookieName: resolveCookieName({
+            cookieName,
+            cookieNameSuffix,
+            isDev,
+        }),
+    });
 
-    const [cookieValue] = safeMatch(rawCookie, cookieRegExp);
-
-    if (!cookieValue) {
+    if (!rawJwt) {
         return undefined;
     }
 
-    const rawJwt = cookieValue.replace(`${resolvedName}=`, '').replace(';', '');
-
-    const jwt = await parseUserJwt(rawJwt, jwtParams);
-
-    return jwt;
+    return await parseUserJwt(rawJwt, jwtParams);
 }

@@ -286,6 +286,7 @@ const demoApiImplementation = implementApi<DemoContext>()(demoApi, {
             },
             csrfHeaderNameOption: demoCsrfOption,
             cookieName: AuthCookie.Auth,
+            isDev: true,
         });
 
         log.faint(

@@ -1,17 +1,23 @@
 /* eslint-disable unicorn/no-document-cookie */
 
-import {assertWrap} from '@augment-vir/assert';
-import {AuthCookie, resolveCookieName} from './cookie.js';
+import {check} from '@augment-vir/assert';
+import {AuthCookie, readCookieValue, resolveCookieName} from './cookie.js';
 
 /** Clear the CSRF cookie from the browser. Use at the start of tests to ensure a clean slate. */
 export function clearCsrfCookieInBrowser(cookieNameSuffix?: string | undefined) {
-    const resolvedName = resolveCookieName(AuthCookie.Csrf, cookieNameSuffix);
+    const resolvedName = resolveCookieName({
+        cookieName: AuthCookie.Csrf,
+        cookieNameSuffix,
+    });
     globalThis.document.cookie = `${resolvedName}=; Path=/; SameSite=Strict; Max-Age=0`;
 }
 
 /** Simulate the browser storing a CSRF token cookie, as if it came from a Set-Cookie header. */
 export function simulateCsrfCookie(csrfToken: string, cookieNameSuffix?: string | undefined) {
-    const resolvedName = resolveCookieName(AuthCookie.Csrf, cookieNameSuffix);
+    const resolvedName = resolveCookieName({
+        cookieName: AuthCookie.Csrf,
+        cookieNameSuffix,
+    });
     globalThis.document.cookie = `${resolvedName}=${csrfToken}; Path=/; SameSite=Strict`;
 }
 
@@ -23,11 +29,20 @@ export function simulateBrowserCookieStorage(
     setCookies: ReadonlyArray<string>,
     cookieNameSuffix?: string | undefined,
 ) {
-    const resolvedName = resolveCookieName(AuthCookie.Csrf, cookieNameSuffix);
-    const csrfSetCookie = setCookies.find((cookie) => cookie.startsWith(resolvedName));
-    if (csrfSetCookie) {
-        const csrfValue = assertWrap.isTruthy(csrfSetCookie.split(';')[0]).split('=')[1];
-        simulateCsrfCookie(assertWrap.isTruthy(csrfValue), cookieNameSuffix);
+    const resolvedName = resolveCookieName({
+        cookieName: AuthCookie.Csrf,
+        cookieNameSuffix,
+    });
+    const csrfValue = setCookies
+        .map((cookie) => {
+            return readCookieValue({
+                rawCookie: cookie,
+                resolvedCookieName: resolvedName,
+            });
+        })
+        .find(check.isTruthy);
+    if (csrfValue) {
+        simulateCsrfCookie(csrfValue, cookieNameSuffix);
     }
 }
 

@@ -70,9 +70,40 @@ describe(extractUserIdFromRequestHeaders.name, () => {
                     jwtParams,
                     csrfHeaderNameOption: testCsrfOption,
                     cookieName: AuthCookie.Auth,
+                    isDev: false,
                 })
             )?.userId,
             mockUserId,
+        );
+    });
+    it('only reads the cookie whose name matches exactly', async () => {
+        const {headers, jwtParams} = await setupHeaders();
+        const lookAlikeCookie = headers.cookie.replace('__Host-auth=', 'x__Host-auth=');
+
+        async function extractWithCookie(cookie: string) {
+            return (
+                await extractUserIdFromRequestHeaders({
+                    headers: {
+                        ...headers,
+                        cookie,
+                    },
+                    jwtParams,
+                    csrfHeaderNameOption: testCsrfOption,
+                    cookieName: AuthCookie.Auth,
+                    isDev: false,
+                })
+            )?.userId;
+        }
+
+        assert.deepEquals(
+            [
+                await extractWithCookie(lookAlikeCookie),
+                await extractWithCookie(`x__Host-auth=garbage; ${headers.cookie}`),
+            ],
+            [
+                undefined,
+                mockUserId,
+            ],
         );
     });
     it('works on valid auth with an array header', async () => {
@@ -90,6 +121,7 @@ describe(extractUserIdFromRequestHeaders.name, () => {
                     jwtParams,
                     csrfHeaderNameOption: testCsrfOption,
                     cookieName: AuthCookie.Auth,
+                    isDev: false,
                 })
             )?.userId,
             mockUserId,
@@ -107,6 +139,7 @@ describe(extractUserIdFromRequestHeaders.name, () => {
                     jwtParams,
                     csrfHeaderNameOption: testCsrfOption,
                     cookieName: AuthCookie.Auth,
+                    isDev: false,
                 })
             )?.userId,
             mockUserId,
@@ -121,6 +154,7 @@ describe(extractUserIdFromRequestHeaders.name, () => {
                 jwtParams,
                 csrfHeaderNameOption: testCsrfOption,
                 cookieName: AuthCookie.Auth,
+                isDev: false,
             }),
         );
     });
@@ -133,6 +167,7 @@ describe(extractUserIdFromRequestHeaders.name, () => {
                 jwtParams,
                 csrfHeaderNameOption: testCsrfOption,
                 cookieName: AuthCookie.Auth,
+                isDev: false,
             }),
         );
     });
@@ -145,6 +180,7 @@ describe(extractUserIdFromRequestHeaders.name, () => {
                 jwtParams,
                 csrfHeaderNameOption: testCsrfOption,
                 cookieName: AuthCookie.Auth,
+                isDev: false,
             }),
         );
     });
@@ -160,6 +196,7 @@ describe(extractUserIdFromRequestHeaders.name, () => {
                 jwtParams,
                 csrfHeaderNameOption: testCsrfOption,
                 cookieName: AuthCookie.Auth,
+                isDev: false,
             }),
         );
     });
@@ -181,6 +218,7 @@ describe(extractUserIdFromRequestHeaders.name, () => {
                 jwtParams,
                 csrfHeaderNameOption: testCsrfOption,
                 cookieName: AuthCookie.Auth,
+                isDev: false,
             }),
         );
     });
@@ -201,6 +239,7 @@ describe(extractUserIdFromRequestHeaders.name, () => {
                 jwtParams,
                 csrfHeaderNameOption: testCsrfOption,
                 cookieName: AuthCookie.Auth,
+                isDev: false,
             }),
         );
     });
@@ -215,6 +254,7 @@ describe(insecureExtractUserIdFromCookieAlone.name, () => {
                 headers: omitObjectKeys(headers, ['cookie']),
                 jwtParams,
                 cookieName: AuthCookie.Auth,
+                isDev: false,
             }),
         );
     });
@@ -227,6 +267,7 @@ describe(insecureExtractUserIdFromCookieAlone.name, () => {
                     headers: omitObjectKeys(headers, [testCsrfHeaderName]),
                     jwtParams,
                     cookieName: AuthCookie.Auth,
+                    isDev: false,
                 })
             )?.userId,
             mockUserId,
@@ -241,6 +282,7 @@ describe(insecureExtractUserIdFromCookieAlone.name, () => {
                     headers,
                     jwtParams,
                     cookieName: AuthCookie.Auth,
+                    isDev: false,
                 })
             )?.userId,
             mockUserId,
@@ -263,6 +305,7 @@ describe(insecureExtractUserIdFromCookieAlone.name, () => {
                 },
                 jwtParams,
                 cookieName: AuthCookie.Auth,
+                isDev: false,
             }),
         );
     });
@@ -282,6 +325,7 @@ describe(insecureExtractUserIdFromCookieAlone.name, () => {
                 },
                 jwtParams,
                 cookieName: AuthCookie.Auth,
+                isDev: false,
             }),
         );
     });
@@ -361,6 +405,7 @@ describe('sign-up then login flow', () => {
             },
             csrfHeaderNameOption: testCsrfOption,
             cookieName: AuthCookie.Auth,
+            isDev: false,
         });
         assert.strictEquals(userIdResult?.userId, mockUserId);
     });
@@ -416,6 +461,7 @@ describe('sign-up then login flow', () => {
             },
             csrfHeaderNameOption: testCsrfOption,
             cookieName: AuthCookie.Auth,
+            isDev: false,
         });
         assert.strictEquals(userIdResult?.userId, mockUserId);
     });
@@ -469,6 +515,7 @@ describe('cookieNameSuffix', () => {
                     jwtParams,
                     csrfHeaderNameOption: testCsrfOption,
                     cookieName: AuthCookie.Auth,
+                    isDev: false,
                     cookieNameSuffix: testSuffix,
                 })
             )?.userId,
@@ -485,6 +532,7 @@ describe('cookieNameSuffix', () => {
                 jwtParams,
                 csrfHeaderNameOption: testCsrfOption,
                 cookieName: AuthCookie.Auth,
+                isDev: false,
                 cookieNameSuffix: testSuffix,
             }),
         );
@@ -499,6 +547,7 @@ describe('cookieNameSuffix', () => {
                 jwtParams,
                 csrfHeaderNameOption: testCsrfOption,
                 cookieName: AuthCookie.Auth,
+                isDev: false,
             }),
         );
     });
@@ -511,8 +560,15 @@ describe('cookieNameSuffix', () => {
         });
 
         const setCookies = logoutHeaders['set-cookie'];
-        const resolvedAuthName = resolveCookieName(AuthCookie.Auth, testSuffix);
-        const resolvedCsrfName = resolveCookieName(AuthCookie.Csrf, testSuffix);
+        const resolvedAuthName = resolveCookieName({
+            cookieName: AuthCookie.Auth,
+            cookieNameSuffix: testSuffix,
+            isDev: true,
+        });
+        const resolvedCsrfName = resolveCookieName({
+            cookieName: AuthCookie.Csrf,
+            cookieNameSuffix: testSuffix,
+        });
 
         assert.deepEquals(setCookies, [
             `${resolvedAuthName}=redacted; Domain=my-origin; HttpOnly; Path=/; SameSite=Strict; MAX-AGE=0`,

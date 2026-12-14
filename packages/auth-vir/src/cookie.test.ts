@@ -6,6 +6,7 @@ import {
     clearCsrfCookie,
     extractCookieJwt,
     generateAuthCookie,
+    readCookieValue,
     resolveCookieName,
 } from './cookie.js';
 import {generateNewJwtKeys, parseJwtKeys} from './jwt/jwt-keys.js';
@@ -56,6 +57,14 @@ describe(clearAuthCookie.name, () => {
             'sign-up=redacted; Domain=my origin; HttpOnly; Path=/; SameSite=Strict; MAX-AGE=0',
         );
     });
+    it('clears a host-only __Host- cookie outside of dev', () => {
+        assert.strictEquals(
+            clearAuthCookie({
+                hostOrigin: 'https://example.com',
+            }),
+            '__Host-auth=redacted; HttpOnly; Path=/; SameSite=Strict; MAX-AGE=0; Secure',
+        );
+    });
     /**
      * Callers pass a whole `CookieParams`, whose `cookieDuration` must not survive into the
      * clearing cookie: a non-zero `MAX-AGE` keeps the redacted cookie alive instead of deleting
@@ -103,6 +112,7 @@ describe('cookie', () => {
                         jwtKeys,
                     },
                     cookieName: AuthCookie.Auth,
+                    isDev: false,
                 })
             )?.data,
             mockJwt,
@@ -116,6 +126,13 @@ describe(generateAuthCookie.name, () => {
 
         const cookie = await generateAuthCookie(mockJwt, cookieParams);
         assert.endsWith(cookie, '; Secure');
+    });
+    it('generates a host-only __Host- cookie by default', async () => {
+        const {mockJwt, cookieParams} = await getCookieParams();
+
+        const cookie = await generateAuthCookie(mockJwt, cookieParams);
+        assert.startsWith(cookie, '__Host-auth=');
+        assert.lacksValue(cookie, 'Domain=');
     });
     it('can generate an insecure cookie', async () => {
         const {mockJwt, cookieParams} = await getCookieParams();
@@ -139,16 +156,74 @@ describe(generateAuthCookie.name, () => {
 });
 
 describe(resolveCookieName.name, () => {
-    it('returns the base name unchanged without a suffix', () => {
-        assert.strictEquals(resolveCookieName(AuthCookie.Auth), AuthCookie.Auth);
+    it('prefixes the auth cookie with __Host- outside of dev', () => {
+        assert.strictEquals(
+            resolveCookieName({
+                cookieName: AuthCookie.Auth,
+            }),
+            '__Host-auth',
+        );
+    });
+
+    it('leaves the base name unchanged in dev', () => {
+        assert.strictEquals(
+            resolveCookieName({
+                cookieName: AuthCookie.Auth,
+                isDev: true,
+            }),
+            AuthCookie.Auth,
+        );
     });
 
     it('appends the suffix with a hyphen', () => {
-        assert.strictEquals(resolveCookieName(AuthCookie.Auth, 'staging'), 'auth-staging');
+        assert.strictEquals(
+            resolveCookieName({
+                cookieName: AuthCookie.SignUp,
+                cookieNameSuffix: 'staging',
+            }),
+            '__Host-sign-up-staging',
+        );
     });
 
-    it('works with the CSRF cookie name', () => {
-        assert.strictEquals(resolveCookieName(AuthCookie.Csrf, 'staging'), 'auth-vir-csrf-staging');
+    it('never prefixes the CSRF cookie', () => {
+        assert.strictEquals(
+            resolveCookieName({
+                cookieName: AuthCookie.Csrf,
+                cookieNameSuffix: 'staging',
+            }),
+            'auth-vir-csrf-staging',
+        );
+    });
+});
+
+describe(readCookieValue.name, () => {
+    it('ignores look-alike cookie names and values', () => {
+        assert.strictEquals(
+            readCookieValue({
+                rawCookie: 'oauth=attacker; pref=auth=attacker; auth=victim',
+                resolvedCookieName: 'auth',
+            }),
+            'victim',
+        );
+    });
+
+    it('reads the first cookie in the header', () => {
+        assert.strictEquals(
+            readCookieValue({
+                rawCookie: 'auth=victim; other=value',
+                resolvedCookieName: 'auth',
+            }),
+            'victim',
+        );
+    });
+
+    it('returns undefined when the cookie is missing', () => {
+        assert.isUndefined(
+            readCookieValue({
+                rawCookie: 'oauth=attacker',
+                resolvedCookieName: 'auth',
+            }),
+        );
     });
 });
 
@@ -170,6 +245,7 @@ describe('extractCookieJwt with cookieNameSuffix', () => {
                         jwtKeys,
                     },
                     cookieName: AuthCookie.Auth,
+                    isDev: false,
                     cookieNameSuffix: 'staging',
                 })
             )?.data,
@@ -190,6 +266,7 @@ describe('extractCookieJwt with cookieNameSuffix', () => {
                     jwtKeys,
                 },
                 cookieName: AuthCookie.Auth,
+                isDev: false,
                 cookieNameSuffix: 'staging',
             }),
         );

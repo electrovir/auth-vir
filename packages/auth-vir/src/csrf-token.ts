@@ -1,11 +1,6 @@
 import {check} from '@augment-vir/assert';
-import {
-    escapeStringForRegExp,
-    randomString,
-    safeMatch,
-    type RequireExactlyOne,
-} from '@augment-vir/common';
-import {AuthCookie, resolveCookieName} from './cookie.js';
+import {randomString, type RequireExactlyOne} from '@augment-vir/common';
+import {AuthCookie, readCookieValue, resolveCookieName} from './cookie.js';
 
 /**
  * Generates a random, cryptographically secure CSRF token string.
@@ -56,11 +51,11 @@ export function resolveCsrfHeaderName(options: Readonly<CsrfHeaderNameOption>): 
  * @category Auth : Client
  */
 export function getCurrentCsrfToken(cookieNameSuffix?: string | undefined): string | undefined {
-    const resolvedName = resolveCookieName(AuthCookie.Csrf, cookieNameSuffix);
-    const cookieRegExp = new RegExp(`${escapeStringForRegExp(resolvedName)}=([^;]+)`);
-    const [
-        ,
-        value,
-    ] = safeMatch(globalThis.document.cookie, cookieRegExp);
-    return value || undefined;
+    return readCookieValue({
+        rawCookie: globalThis.document.cookie,
+        resolvedCookieName: resolveCookieName({
+            cookieName: AuthCookie.Csrf,
+            cookieNameSuffix,
+        }),
+    });
 }

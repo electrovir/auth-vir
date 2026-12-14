@@ -28,6 +28,7 @@ import {
     clearCsrfCookie,
     generateAuthCookie,
     generateCsrfCookie,
+    readCookieValue,
     resolveCookieName,
     type CookieParams,
 } from '../cookie.js';
@@ -207,9 +208,10 @@ export type BackendAuthClientConfig<
          */
         csrfCookieOrigin: string;
         /**
-         * Optional suffix appended to cookie names (e.g., `'staging'` produces `auth-staging`,
-         * `auth-vir-csrf-staging`). When `undefined`, cookie names are unchanged. Useful for
-         * running multiple environments on the same domain without cookie collisions.
+         * Optional suffix appended to cookie names (e.g., `'staging'` produces
+         * `__Host-auth-staging` (`auth-staging` in dev) and `auth-vir-csrf-staging`). When
+         * `undefined`, cookie names are unchanged. Useful for running multiple environments on the
+         * same domain without cookie collisions.
          */
         cookieNameSuffix: string;
         /**
@@ -576,6 +578,7 @@ export class BackendAuthClient<
             csrfHeaderNameOption: this.config.csrf,
             cookieName: isSignUpCookie ? AuthCookie.SignUp : AuthCookie.Auth,
             cookieNameSuffix: this.config.cookieNameSuffix,
+            isDev: this.config.isDev,
         });
         if (!userIdResult) {
             this.logForUser(
@@ -851,14 +854,14 @@ export class BackendAuthClient<
          */
         startNewSession: boolean;
     }>): Promise<OutgoingHttpHeaders> {
-        const oppositeCookieName = isSignUpCookie ? AuthCookie.Auth : AuthCookie.SignUp;
-        const resolvedOppositeCookieName = resolveCookieName(
-            oppositeCookieName,
-            this.config.cookieNameSuffix,
-        );
-        const hasExistingOppositeCookie = requestHeaders.cookie?.includes(
-            `${resolvedOppositeCookieName}=`,
-        );
+        const hasExistingOppositeCookie = !!readCookieValue({
+            rawCookie: requestHeaders.cookie || '',
+            resolvedCookieName: resolveCookieName({
+                cookieName: isSignUpCookie ? AuthCookie.Auth : AuthCookie.SignUp,
+                cookieNameSuffix: this.config.cookieNameSuffix,
+                isDev: this.config.isDev,
+            }),
+        });
 
         const discardOppositeCookieHeaders = hasExistingOppositeCookie
             ? generateLogoutHeaders(
@@ -880,6 +883,7 @@ export class BackendAuthClient<
                   csrfHeaderNameOption: this.config.csrf,
                   cookieName: isSignUpCookie ? AuthCookie.SignUp : AuthCookie.Auth,
                   cookieNameSuffix: this.config.cookieNameSuffix,
+                  isDev: this.config.isDev,
               });
 
         const cookieParams = await this.getCookieParams({
@@ -993,6 +997,7 @@ export class BackendAuthClient<
             jwtParams: await this.getJwtParams(),
             cookieName: AuthCookie.Auth,
             cookieNameSuffix: this.config.cookieNameSuffix,
+            isDev: this.config.isDev,
         });
 
         if (!userIdResult) {

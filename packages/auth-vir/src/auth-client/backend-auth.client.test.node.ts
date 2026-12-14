@@ -198,6 +198,66 @@ describe(BackendAuthClient.name, () => {
             await adapter.pgliteClient.close();
         }
     });
+    it('reads and clears the __Host- cookies it sets outside of dev', async (testContext) => {
+        const {backendAuthClient, mockUser, prismaClient, adapter} =
+            await setupBackendAuthClientTest({
+                testContext,
+                authClientConfigOverrides: {
+                    isDev: false,
+                },
+            });
+
+        try {
+            assert.isDefined(mockUser, 'Failed to find mock user.');
+
+            const loginHeaders = await backendAuthClient.createLoginHeaders({
+                isSignUpCookie: false,
+                requestHeaders: {},
+                userId: mockUser.id,
+            });
+            const userResult = await backendAuthClient.getSecureUser({
+                requestHeaders: {
+                    [testCsrfHeaderName]: extractCsrfTokenFromSetCookies(loginHeaders),
+                    cookie: setCookieHeaderToRegularCookieHeader(loginHeaders),
+                },
+                isSignUpCookie: false,
+                allowUserAuthRefresh: false,
+            });
+            const logoutHeaders = await backendAuthClient.createLogoutHeaders({
+                allCookies: true,
+                requestHeaders: {},
+            });
+
+            function extractSetCookieNames(headers: Readonly<OutgoingHttpHeaders>) {
+                return removeDuplicates(
+                    ensureArray(headers['set-cookie'] || []).map((cookie) => cookie.split('=')[0]),
+                ).toSorted();
+            }
+
+            assert.deepEquals(
+                {
+                    user: userResult?.user,
+                    loginCookieNames: extractSetCookieNames(loginHeaders),
+                    logoutCookieNames: extractSetCookieNames(logoutHeaders),
+                },
+                {
+                    user: mockUser,
+                    loginCookieNames: [
+                        '__Host-auth',
+                        AuthCookie.Csrf,
+                    ],
+                    logoutCookieNames: [
+                        '__Host-auth',
+                        '__Host-sign-up',
+                        AuthCookie.Csrf,
+                    ],
+                },
+            );
+        } finally {
+            await prismaClient.$disconnect();
+            await adapter.pgliteClient.close();
+        }
+    });
     it('starts a new session on login when startNewSession is set', async (testContext) => {
         const {backendAuthClient, mockUser, prismaClient, adapter} =
             await setupBackendAuthClientTest({

@@ -77,13 +77,19 @@ export async function extractUserIdFromRequestHeaders<UserId extends string | nu
     csrfHeaderNameOption,
     cookieName,
     cookieNameSuffix,
-}: Readonly<{
-    headers: HeaderContainer;
-    jwtParams: Readonly<ParseJwtParams>;
-    csrfHeaderNameOption: Readonly<CsrfHeaderNameOption>;
-    cookieName: AuthCookie;
-    cookieNameSuffix?: string | undefined;
-}>): Promise<Readonly<UserIdResult<UserId>> | undefined> {
+    isDev,
+}: Readonly<
+    {
+        headers: HeaderContainer;
+        jwtParams: Readonly<ParseJwtParams>;
+        csrfHeaderNameOption: Readonly<CsrfHeaderNameOption>;
+        cookieName: AuthCookie;
+        /** Must match the `isDev` used to generate the cookie, since it changes the cookie's name. */
+        isDev: boolean;
+    } & PartialWithUndefined<{
+        cookieNameSuffix: string;
+    }>
+>): Promise<Readonly<UserIdResult<UserId>> | undefined> {
     try {
         const csrfToken = readCsrfTokenHeader(headers, csrfHeaderNameOption);
         const cookie = readHeader(headers, 'cookie');
@@ -97,6 +103,7 @@ export async function extractUserIdFromRequestHeaders<UserId extends string | nu
             jwtParams,
             cookieName,
             cookieNameSuffix,
+            isDev,
         });
 
         if (!jwt || jwt.data.csrfToken !== csrfToken) {
@@ -129,12 +136,18 @@ export async function insecureExtractUserIdFromCookieAlone<UserId extends string
     jwtParams,
     cookieName,
     cookieNameSuffix,
-}: Readonly<{
-    headers: HeaderContainer;
-    jwtParams: Readonly<ParseJwtParams>;
-    cookieName: AuthCookie;
-    cookieNameSuffix?: string | undefined;
-}>): Promise<Readonly<UserIdResult<UserId>> | undefined> {
+    isDev,
+}: Readonly<
+    {
+        headers: HeaderContainer;
+        jwtParams: Readonly<ParseJwtParams>;
+        cookieName: AuthCookie;
+        /** Must match the `isDev` used to generate the cookie, since it changes the cookie's name. */
+        isDev: boolean;
+    } & PartialWithUndefined<{
+        cookieNameSuffix: string;
+    }>
+>): Promise<Readonly<UserIdResult<UserId>> | undefined> {
     try {
         const cookie = readHeader(headers, 'cookie');
 
@@ -147,6 +160,7 @@ export async function insecureExtractUserIdFromCookieAlone<UserId extends string
             jwtParams,
             cookieName,
             cookieNameSuffix,
+            isDev,
         });
 
         if (!jwt) {
