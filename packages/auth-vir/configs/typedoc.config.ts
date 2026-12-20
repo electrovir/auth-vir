@@ -18,6 +18,7 @@ export const typeDocConfig: Partial<TypeDocOptions> = {
         'Clients',
         'Auth : Host',
         'Auth : Client',
+        'MFA',
         'Keys',
         'Mock',
         'Internal',

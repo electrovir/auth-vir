@@ -8,5 +8,8 @@ module.exports = {
     ],
     words: [
         ...baseConfig.words,
+        'ciphertext',
+        'totp',
+        'usernameless',
     ],
 };

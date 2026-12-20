@@ -1,5 +1,5 @@
 import {type PartialWithUndefined, type SelectFrom} from '@augment-vir/common';
-import {type FullDate, type UtcTimezone} from 'date-vir';
+import {type FullDate, toTimestamp, type UtcTimezone} from 'date-vir';
 import {
     type AuthCookie,
     clearAuthCookie,
@@ -10,8 +10,9 @@ import {
     generateCsrfCookie,
 } from './cookie.js';
 import {type CsrfHeaderNameOption, generateCsrfToken, resolveCsrfHeaderName} from './csrf-token.js';
-import {type ParseJwtParams} from './jwt/jwt.js';
+import {type ParsedJwt, type ParseJwtParams} from './jwt/jwt.js';
 import {type JwtUserData} from './jwt/user-jwt.js';
+import {isMfaSatisfied, MfaState, type SessionMfa} from './mfa/session-mfa.js';
 
 /**
  * All possible headers container types supported by {@link extractUserIdFromRequestHeaders}.
@@ -50,11 +51,30 @@ export type UserIdResult<UserId extends string | number> = {
     /** The CSRF token embedded in the JWT. */
     csrfToken: string;
     /**
-     * Unix timestamp (in milliseconds) when the session was originally started. Used to enforce max
-     * session duration.
+     * Unix milliseconds when the session started. Falls back to the JWT issue time for older
+     * cookies.
      */
-    sessionStartedAt: JwtUserData['sessionStartedAt'];
+    sessionStartedAt: number;
+    /** {@link MfaState.NotRequired} for JWTs issued before MFA support. */
+    mfa: SessionMfa;
 };
+
+function createUserIdResult<UserId extends string | number>(
+    jwt: Readonly<ParsedJwt<JwtUserData>>,
+    cookieName: AuthCookie,
+): UserIdResult<UserId> {
+    return {
+        userId: jwt.data.userId satisfies JwtUserData['userId'] as UserId,
+        jwtExpiration: jwt.jwtExpiration,
+        jwtIssuedAt: jwt.jwtIssuedAt,
+        cookieName,
+        csrfToken: jwt.data.csrfToken,
+        sessionStartedAt: jwt.data.sessionStartedAt ?? toTimestamp(jwt.jwtIssuedAt),
+        mfa: jwt.data.mfa || {
+            state: MfaState.NotRequired,
+        },
+    };
+}
 
 function readCsrfTokenHeader(
     headers: HeaderContainer,
@@ -69,7 +89,8 @@ function readCsrfTokenHeader(
  * you should compare it to users stored in your database.
  *
  * @category Auth : Host
- * @returns The extracted user id or `undefined` if no valid auth headers exist.
+ * @returns The extracted user id or `undefined` if no valid auth headers exist, or if the session
+ *   still owes a second factor and `allowPendingMfa` is not set.
  */
 export async function extractUserIdFromRequestHeaders<UserId extends string | number>({
     headers,
@@ -78,6 +99,7 @@ export async function extractUserIdFromRequestHeaders<UserId extends string | nu
     cookieName,
     cookieNameSuffix,
     isDev,
+    allowPendingMfa,
 }: Readonly<
     {
         headers: HeaderContainer;
@@ -88,6 +110,11 @@ export async function extractUserIdFromRequestHeaders<UserId extends string | nu
         isDev: boolean;
     } & PartialWithUndefined<{
         cookieNameSuffix: string;
+        /**
+         * Also return sessions that still owe a second factor. Their user is not signed in yet, so
+         * only set this where that second factor gets verified.
+         */
+        allowPendingMfa: boolean;
     }>
 >): Promise<Readonly<UserIdResult<UserId>> | undefined> {
     try {
@@ -110,14 +137,12 @@ export async function extractUserIdFromRequestHeaders<UserId extends string | nu
             return undefined;
         }
 
-        return {
-            userId: jwt.data.userId as UserId,
-            jwtExpiration: jwt.jwtExpiration,
-            jwtIssuedAt: jwt.jwtIssuedAt,
-            cookieName,
-            csrfToken: jwt.data.csrfToken,
-            sessionStartedAt: jwt.data.sessionStartedAt,
-        };
+        const userIdResult = createUserIdResult<UserId>(jwt, cookieName);
+
+        return isMfaSatisfied[userIdResult.mfa.state] ||
+            (allowPendingMfa && Date.now() < toTimestamp(jwt.jwtExpiration))
+            ? userIdResult
+            : undefined;
     } catch {
         return undefined;
     }
@@ -126,7 +151,8 @@ export async function extractUserIdFromRequestHeaders<UserId extends string | nu
 /**
  * Extract a user id from just the cookie, without CSRF token validation. This is _less secure_ than
  * {@link extractUserIdFromRequestHeaders} as a result. This should only be used in rare
- * circumstances where you cannot rely on client-side JavaScript to insert the CSRF token.
+ * circumstances where you cannot rely on client-side JavaScript to insert the CSRF token. A session
+ * that still owes a second factor is never returned.
  *
  * @deprecated Prefer {@link extractUserIdFromRequestHeaders} instead: it is more secure.
  * @category Auth : Host
@@ -167,14 +193,9 @@ export async function insecureExtractUserIdFromCookieAlone<UserId extends string
             return undefined;
         }
 
-        return {
-            userId: jwt.data.userId as UserId,
-            jwtExpiration: jwt.jwtExpiration,
-            jwtIssuedAt: jwt.jwtIssuedAt,
-            cookieName,
-            csrfToken: jwt.data.csrfToken,
-            sessionStartedAt: jwt.data.sessionStartedAt,
-        };
+        const userIdResult = createUserIdResult<UserId>(jwt, cookieName);
+
+        return isMfaSatisfied[userIdResult.mfa.state] ? userIdResult : undefined;
     } catch {
         return undefined;
     }
@@ -185,6 +206,9 @@ export async function insecureExtractUserIdFromCookieAlone<UserId extends string
  * and the CSRF token cookie. The CSRF cookie is not `HttpOnly` so that frontend JavaScript can read
  * it and inject the value as a request header.
  *
+ * The session these headers start owes no second factor. For a multi-factor login, use
+ * `BackendAuthClient.createLoginHeaders` instead.
+ *
  * @category Auth : Host
  */
 export async function generateSuccessfulLoginHeaders(
@@ -192,8 +216,8 @@ export async function generateSuccessfulLoginHeaders(
     userId: string | number,
     cookieConfig: Readonly<CookieParams>,
     /**
-     * The timestamp (in seconds) when the session originally started. If not provided, the current
-     * time will be used (for new sessions).
+     * The timestamp (in milliseconds) when the session originally started. If not provided, the
+     * current time will be used (for new sessions).
      */
     sessionStartedAt?: number | undefined,
 ): Promise<Record<string, string[]>> {

@@ -10,13 +10,13 @@ import {
 } from '@augment-vir/common';
 import {
     calculateRelativeDate,
-    createUtcFullDate,
+    convertDuration,
     getNowInUtcTimezone,
     isDateAfter,
-    toTimestamp,
     type AnyDuration,
 } from 'date-vir';
 import {type IncomingHttpHeaders, type OutgoingHttpHeaders} from 'node:http';
+import {checkValidShape} from 'object-shape-tester';
 import {
     extractUserIdFromRequestHeaders,
     generateLogoutHeaders,
@@ -26,8 +26,10 @@ import {
 import {
     AuthCookie,
     clearCsrfCookie,
+    clearMfaTrustCookie,
     generateAuthCookie,
     generateCsrfCookie,
+    generateMfaTrustCookie,
     readCookieValue,
     resolveCookieName,
     type CookieParams,
@@ -36,6 +38,10 @@ import {generateCsrfToken, type CsrfHeaderNameOption} from '../csrf-token.js';
 import {AuthHeaderName, mergeHeaderValues} from '../headers.js';
 import {generateNewJwtKeys, parseJwtKeys, type JwtKeys, type RawJwtKeys} from '../jwt/jwt-keys.js';
 import {defaultAllowedClockSkew, type CreateJwtParams, type ParseJwtParams} from '../jwt/jwt.js';
+import {isMfaFresh} from '../mfa/is-mfa-fresh.js';
+import {type MfaFactor} from '../mfa/mfa-factor.js';
+import {signMfaTrustToken, verifyMfaTrustToken, type MfaTrust} from '../mfa/mfa-trust-token.js';
+import {isMfaSatisfied, MfaState, sessionMfaShape, type SessionMfa} from '../mfa/session-mfa.js';
 import {isSessionRefreshReady} from './is-session-refresh-ready.js';
 
 /**
@@ -66,6 +72,11 @@ export type GetUserResult<
          * time for cookies that predate session start tracking.
          */
         sessionStartedAt: number;
+        /**
+         * Only {@link MfaState.Pending} when the user was requested with `allowPendingMfa`: such a
+         * user is not signed in yet (see {@link isMfaSatisfied}).
+         */
+        mfa: SessionMfa;
     };
     /**
      * This should be merged into your own response headers. It usually contains auth cookie
@@ -73,6 +84,20 @@ export type GetUserResult<
      */
     responseHeaders: OutgoingHttpHeaders;
 };
+
+/**
+ * A session lookup checks the normal login cookie without refreshing it by default.
+ *
+ * @category Internal
+ */
+export type SessionRequest = {
+    requestHeaders: Readonly<IncomingHttpHeaders>;
+} & PartialWithUndefined<{
+    /** Read the temporary sign-up cookie instead. */
+    isSignUpCookie: boolean;
+    /** Include refresh headers when the session is due for renewal. */
+    allowUserAuthRefresh: boolean;
+}>;
 
 /**
  * Config for {@link BackendAuthClient}.
@@ -92,6 +117,11 @@ export type BackendAuthClientConfig<
         getUserFromDatabase: (userParams: {
             /** The user id extracted from the request cookie. */
             userId: UserId;
+            /**
+             * Start of the request's session in Unix milliseconds. Reject sessions older than the
+             * user's last reset here. Undefined for an assumed user or a brand-new login.
+             */
+            sessionStartedAt: number | undefined;
             /** Indicates that we're loading the user from a sign up cookie. */
             isSignUpCookie: boolean;
             /**
@@ -175,6 +205,12 @@ export type BackendAuthClientConfig<
          */
         userSessionIdleTimeout: Readonly<AnyDuration>;
         /**
+         * Time to complete the second factor, capped at the session idle timeout.
+         *
+         * @default {minutes: 5}
+         */
+        pendingMfaDuration: Readonly<AnyDuration>;
+        /**
          * How long into a user's session when we should start trying to refresh their session.
          *
          * @default {minutes: 2}
@@ -217,9 +253,10 @@ export type BackendAuthClientConfig<
         /**
          * Attach your own cookies to auth-vir's `set-cookie` headers so they share the auth
          * session's lifetime. Called whenever `getSecureUser` finds a user and whenever
-         * `createLoginHeaders` runs (both with `session` set), and from `createLogoutHeaders` (with
-         * `session` set to `undefined`, meaning the returned cookies should clear yours). Not
-         * called from `getInsecureUser`.
+         * `createLoginHeaders` or `markMfaVerified` runs (all with `session` set, unless the
+         * session still owes a second factor), and from `createLogoutHeaders` (with `session` set
+         * to `undefined`, meaning the returned cookies should clear yours). Not called from
+         * `getInsecureUser`.
          */
         createExtraCookies(params: {
             requestHeaders: Readonly<IncomingHttpHeaders>;
@@ -231,8 +268,8 @@ export type BackendAuthClientConfig<
              */
             isSignUpCookie: boolean;
             /**
-             * `undefined` on logout, and on login when `getUserFromDatabase` finds no user for the
-             * logged-in user id.
+             * `undefined` on logout, on login when `getUserFromDatabase` finds no user for the
+             * logged-in user id, and while the session still owes a second factor.
              */
             session:
                 | {
@@ -241,6 +278,13 @@ export type BackendAuthClientConfig<
                   }
                 | undefined;
         }): MaybePromise<string | string[] | undefined>;
+        /**
+         * How long a browser stays trusted after `markMfaVerified` runs with `trustDevice` set:
+         * until then, `checkMfaTrust` lets logins from that browser skip the second factor. A
+         * stolen trust cookie skips the second factor for just as long. Leave this unset to never
+         * trust browsers.
+         */
+        mfaTrustDuration: Readonly<AnyDuration>;
     }>
 >;
 
@@ -308,6 +352,7 @@ export class BackendAuthClient<
 
     /** Get all the parameters used for cookie generation. */
     protected async getCookieParams({
+        pendingMfa,
         isSignUpCookie,
         requestHeaders,
     }: {
@@ -319,6 +364,7 @@ export class BackendAuthClient<
          */
         isSignUpCookie: boolean;
         requestHeaders: Readonly<IncomingHttpHeaders> | undefined;
+        pendingMfa?: boolean | undefined;
     }): Promise<Readonly<CookieParams>> {
         const serviceOrigin = requestHeaders
             ? await this.config.generateServiceOrigin?.({
@@ -326,10 +372,32 @@ export class BackendAuthClient<
               })
             : undefined;
 
+        const jwtParams = await this.getJwtParams();
+        const cookieDuration = pendingMfa
+            ? {
+                  milliseconds: Math.min(
+                      convertDuration(jwtParams.jwtDuration, {
+                          milliseconds: true,
+                      }).milliseconds,
+                      convertDuration(
+                          this.config.pendingMfaDuration || {
+                              minutes: 5,
+                          },
+                          {
+                              milliseconds: true,
+                          },
+                      ).milliseconds,
+                  ),
+              }
+            : jwtParams.jwtDuration;
+
         return {
-            cookieDuration: this.config.userSessionIdleTimeout || defaultSessionIdleTimeout,
+            cookieDuration,
             hostOrigin: serviceOrigin || this.config.serviceOrigin,
-            jwtParams: await this.getJwtParams(),
+            jwtParams: {
+                ...jwtParams,
+                jwtDuration: cookieDuration,
+            },
             isDev: this.config.isDev,
             authCookie: isSignUpCookie ? AuthCookie.SignUp : AuthCookie.Auth,
             cookieNameSuffix: this.config.cookieNameSuffix,
@@ -338,12 +406,14 @@ export class BackendAuthClient<
 
     /** Calls the provided `createExtraCookies` config, if any. */
     protected async createExtraCookies({
+        cookieParams,
         requestHeaders,
         isSignUpCookie,
         session,
     }: {
         requestHeaders: Readonly<IncomingHttpHeaders>;
         isSignUpCookie: boolean;
+        cookieParams?: Readonly<CookieParams> | undefined;
         session: {user: DatabaseUser; isAssumed: boolean} | undefined;
     }): Promise<string | string[] | undefined> {
         if (!this.config.createExtraCookies) {
@@ -352,10 +422,12 @@ export class BackendAuthClient<
 
         return await this.config.createExtraCookies({
             requestHeaders,
-            cookieParams: await this.getCookieParams({
-                isSignUpCookie,
-                requestHeaders,
-            }),
+            cookieParams:
+                cookieParams ||
+                (await this.getCookieParams({
+                    isSignUpCookie,
+                    requestHeaders,
+                })),
             isSignUpCookie,
             session,
         });
@@ -363,21 +435,24 @@ export class BackendAuthClient<
 
     /** Calls the provided `getUserFromDatabase` config. */
     protected async getDatabaseUser({
+        sessionStartedAt,
         isSignUpCookie,
         userId,
         assumingUser,
         requestHeaders,
     }: {
         userId: UserId | undefined;
+        sessionStartedAt?: number | undefined;
         assumingUser: AssumedUserParams | undefined;
         isSignUpCookie: boolean;
         requestHeaders: IncomingHttpHeaders;
     }): Promise<undefined | DatabaseUser> {
-        if (!userId) {
+        if (userId == undefined || userId === '') {
             return undefined;
         }
 
         const authenticatedUser = await this.config.getUserFromDatabase({
+            sessionStartedAt,
             assumingUser,
             userId,
             isSignUpCookie,
@@ -402,7 +477,17 @@ export class BackendAuthClient<
         return authenticatedUser;
     }
 
-    /** Creates a `'cookie-set'` header to refresh the user's session cookie. */
+    /** The absolute lifetime of a session is independent of its most recent refresh. */
+    protected isPastMaxSessionDuration(sessionStartedAt: number) {
+        return (
+            Date.now() - sessionStartedAt >=
+            convertDuration(this.config.maxSessionDuration || defaultMaxSessionDuration, {
+                milliseconds: true,
+            }).milliseconds
+        );
+    }
+
+    /** Creates a `'set-cookie'` header to refresh the user's session cookie. */
     protected async createCookieRefreshHeaders({
         userIdResult,
         requestHeaders,
@@ -410,6 +495,19 @@ export class BackendAuthClient<
         userIdResult: Readonly<UserIdResult<UserId>>;
         requestHeaders: IncomingHttpHeaders;
     }): Promise<OutgoingHttpHeaders | undefined> {
+        /** Refreshing would let a session that never passes its second factor stay alive. */
+        if (!isMfaSatisfied[userIdResult.mfa.state]) {
+            this.logForUser(
+                {
+                    user: undefined,
+                    userId: userIdResult.userId,
+                    assumedUserParams: undefined,
+                },
+                'Session refresh denied: second factor still owed',
+            );
+            return undefined;
+        }
+
         const now = getNowInUtcTimezone();
 
         const clockSkew = this.config.allowedClockSkew || defaultAllowedClockSkew;
@@ -436,37 +534,6 @@ export class BackendAuthClient<
             return undefined;
         }
 
-        /**
-         * Check if the session has exceeded the max session duration. If so, don't refresh the
-         * session and let it expire naturally.
-         */
-        const maxSessionDuration = this.config.maxSessionDuration || defaultMaxSessionDuration;
-        if (userIdResult.sessionStartedAt) {
-            const sessionStartDate = createUtcFullDate(userIdResult.sessionStartedAt);
-            const maxSessionEndDate = calculateRelativeDate(sessionStartDate, maxSessionDuration);
-            const isSessionExpired = isDateAfter({
-                fullDate: now,
-                relativeTo: maxSessionEndDate,
-            });
-
-            if (isSessionExpired) {
-                this.logForUser(
-                    {
-                        user: undefined,
-                        userId: userIdResult.userId,
-                        assumedUserParams: undefined,
-                    },
-                    'Session refresh denied: max session duration exceeded',
-                    {
-                        sessionStartedAt: userIdResult.sessionStartedAt,
-                        maxSessionEndDate: JSON.stringify(maxSessionEndDate),
-                        now: JSON.stringify(now),
-                    },
-                );
-                return undefined;
-            }
-        }
-
         const sessionRefreshStartTime =
             this.config.sessionRefreshStartTime || defaultSessionRefreshStartTime;
         const isRefreshReady = isSessionRefreshReady({
@@ -476,33 +543,15 @@ export class BackendAuthClient<
         });
 
         if (isRefreshReady) {
-            const isSignUpCookie = userIdResult.cookieName === AuthCookie.SignUp;
-            const cookieParams = await this.getCookieParams({
-                isSignUpCookie,
-                requestHeaders,
+            return await this.refreshLoginHeaders({
+                userId: userIdResult.userId,
+                cookieParams: await this.getCookieParams({
+                    isSignUpCookie: userIdResult.cookieName === AuthCookie.SignUp,
+                    requestHeaders,
+                }),
+                existingUserIdResult: userIdResult,
+                mfa: userIdResult.mfa,
             });
-
-            const authCookie = await generateAuthCookie(
-                {
-                    csrfToken: userIdResult.csrfToken,
-                    userId: userIdResult.userId,
-                    sessionStartedAt:
-                        userIdResult.sessionStartedAt ?? toTimestamp(userIdResult.jwtIssuedAt),
-                },
-                cookieParams,
-            );
-            const csrfCookie = generateCsrfCookie(userIdResult.csrfToken, {
-                ...cookieParams,
-                hostOrigin: this.resolveCsrfCookieOrigin(cookieParams.hostOrigin),
-                cookieNameSuffix: this.config.cookieNameSuffix,
-            });
-
-            return {
-                'set-cookie': [
-                    authCookie,
-                    csrfCookie,
-                ],
-            };
         } else {
             this.logForUser(
                 {
@@ -543,7 +592,7 @@ export class BackendAuthClient<
         const parsedAssumedUserData =
             await this.config.assumeUser.parseAssumedUserHeaderValue(assumedUserHeader);
 
-        if (!parsedAssumedUserData || !parsedAssumedUserData.userId) {
+        if (parsedAssumedUserData?.userId == undefined || parsedAssumedUserData.userId === '') {
             return undefined;
         }
 
@@ -557,28 +606,52 @@ export class BackendAuthClient<
         return assumedUser;
     }
 
-    /** Securely extract a user from their request headers. */
-    public async getSecureUser({
+    /** Checks the session cookie and CSRF header without loading a database user. */
+    protected async extractSessionUserId({
         requestHeaders,
         isSignUpCookie,
-        allowUserAuthRefresh,
-    }: {
-        requestHeaders: IncomingHttpHeaders;
+        allowPendingMfa,
+    }: Readonly<{
+        requestHeaders: Readonly<IncomingHttpHeaders>;
         isSignUpCookie: boolean;
-        /**
-         * If true, this method will generate headers to refresh the user's auth session. This
-         * should likely only be done with a specific endpoint, like whatever endpoint you trigger
-         * with the frontend auth client's `checkUser.performCheck` callback.
-         */
-        allowUserAuthRefresh: boolean;
-    }): Promise<GetUserResult<DatabaseUser, UserId> | undefined> {
-        const userIdResult = await extractUserIdFromRequestHeaders<UserId>({
+        allowPendingMfa?: boolean | undefined;
+    }>) {
+        const session = await extractUserIdFromRequestHeaders<UserId>({
             headers: requestHeaders,
             jwtParams: await this.getJwtParams(),
             csrfHeaderNameOption: this.config.csrf,
             cookieName: isSignUpCookie ? AuthCookie.SignUp : AuthCookie.Auth,
             cookieNameSuffix: this.config.cookieNameSuffix,
             isDev: this.config.isDev,
+            allowPendingMfa,
+        });
+        return session && !this.isPastMaxSessionDuration(session.sessionStartedAt)
+            ? session
+            : undefined;
+    }
+
+    /** Securely extract a user from their request headers. */
+    public async getSecureUser({
+        requestHeaders,
+        isSignUpCookie = false,
+        allowUserAuthRefresh,
+        allowPendingMfa,
+    }: Readonly<
+        SessionRequest &
+            PartialWithUndefined<{
+                /**
+                 * Also return users whose session still owes a second factor (see
+                 * `cookieSession.mfa`). They are not signed in yet. Only set this where the second
+                 * factor gets verified. Pending sessions never refresh or assume another user.
+                 * `createExtraCookies` receives an undefined session so it can clear old cookies.
+                 */
+                allowPendingMfa: boolean;
+            }>
+    >): Promise<GetUserResult<DatabaseUser, UserId> | undefined> {
+        const userIdResult = await this.extractSessionUserId({
+            requestHeaders,
+            isSignUpCookie,
+            allowPendingMfa,
         });
         if (!userIdResult) {
             this.logForUser(
@@ -587,7 +660,7 @@ export class BackendAuthClient<
                     userId: undefined,
                     assumedUserParams: undefined,
                 },
-                'getSecureUser: failed to extract user ID from request headers (invalid JWT, missing cookie, or CSRF mismatch)',
+                'getSecureUser: failed to extract user ID from request headers (invalid JWT, missing cookie, CSRF mismatch, or second factor still owed)',
                 {
                     isSignUpCookie,
                 },
@@ -597,6 +670,7 @@ export class BackendAuthClient<
 
         const user = await this.getDatabaseUser({
             userId: userIdResult.userId,
+            sessionStartedAt: userIdResult.sessionStartedAt,
             assumingUser: undefined,
             isSignUpCookie,
             requestHeaders,
@@ -617,10 +691,14 @@ export class BackendAuthClient<
             return undefined;
         }
 
-        const assumedUser = await this.getAssumedUser({
-            requestHeaders,
-            user,
-        });
+        const isSignedIn = isMfaSatisfied[userIdResult.mfa.state];
+
+        const assumedUser = isSignedIn
+            ? await this.getAssumedUser({
+                  requestHeaders,
+                  user,
+              })
+            : undefined;
 
         const cookieRefreshHeaders = allowUserAuthRefresh
             ? await this.createCookieRefreshHeaders({
@@ -633,16 +711,17 @@ export class BackendAuthClient<
          * Always include the CSRF cookie so it gets re-established if the browser clears it. When
          * session refresh fires, its headers already include a CSRF cookie.
          */
-        const authCookieOrigin =
-            (await this.config.generateServiceOrigin?.({
-                requestHeaders,
-            })) || this.config.serviceOrigin;
-
-        const csrfCookie = generateCsrfCookie(userIdResult.csrfToken, {
-            hostOrigin: this.resolveCsrfCookieOrigin(authCookieOrigin),
-            isDev: this.config.isDev,
-            cookieNameSuffix: this.config.cookieNameSuffix,
-        });
+        const sessionCookies =
+            cookieRefreshHeaders?.['set-cookie'] ||
+            generateCsrfCookie(userIdResult.csrfToken, {
+                hostOrigin: this.resolveCsrfCookieOrigin(
+                    (await this.config.generateServiceOrigin?.({
+                        requestHeaders,
+                    })) || this.config.serviceOrigin,
+                ),
+                isDev: this.config.isDev,
+                cookieNameSuffix: this.config.cookieNameSuffix,
+            });
 
         const session = {
             user: assumedUser || user,
@@ -653,17 +732,16 @@ export class BackendAuthClient<
             ...session,
             cookieSession: {
                 userId: userIdResult.userId,
-                sessionStartedAt:
-                    userIdResult.sessionStartedAt ?? toTimestamp(userIdResult.jwtIssuedAt),
+                sessionStartedAt: userIdResult.sessionStartedAt,
+                mfa: userIdResult.mfa,
             },
             responseHeaders: {
                 'set-cookie': mergeHeaderValues(
-                    cookieRefreshHeaders?.['set-cookie'],
-                    csrfCookie,
+                    sessionCookies,
                     await this.createExtraCookies({
                         requestHeaders,
                         isSignUpCookie,
-                        session,
+                        session: isSignedIn ? session : undefined,
                     }),
                 ),
             },
@@ -771,23 +849,26 @@ export class BackendAuthClient<
     }
 
     /**
-     * Refreshes a login session by reissuing the auth cookie with the same CSRF token instead of
-     * generating a new one.
+     * Refreshes a login session by reissuing the auth cookie with the same CSRF token and session
+     * start instead of generating new ones.
      */
     protected async refreshLoginHeaders({
         userId,
         cookieParams,
         existingUserIdResult,
+        mfa,
     }: {
         userId: UserId;
         cookieParams: Readonly<CookieParams>;
         existingUserIdResult: Readonly<UserIdResult<UserId>>;
+        mfa: Readonly<SessionMfa>;
     }): Promise<Record<string, string | string[]>> {
         const authCookie = await generateAuthCookie(
             {
                 csrfToken: existingUserIdResult.csrfToken,
                 userId,
                 sessionStartedAt: existingUserIdResult.sessionStartedAt,
+                mfa,
             },
             cookieParams,
         );
@@ -810,6 +891,7 @@ export class BackendAuthClient<
     protected async generateFreshLoginHeaders(
         userId: UserId,
         cookieParams: Readonly<CookieParams>,
+        mfa: Readonly<SessionMfa>,
     ): Promise<Record<string, string[]>> {
         const csrfToken = generateCsrfToken();
 
@@ -818,6 +900,7 @@ export class BackendAuthClient<
                 csrfToken,
                 userId,
                 sessionStartedAt: Date.now(),
+                mfa,
             },
             cookieParams,
         );
@@ -840,20 +923,73 @@ export class BackendAuthClient<
     public async createLoginHeaders({
         userId,
         requestHeaders,
-        isSignUpCookie,
+        isSignUpCookie = false,
+        mfa = {
+            state: MfaState.NotRequired,
+        },
         startNewSession,
-    }: {
+    }: Readonly<
+        {
+            userId: UserId;
+            requestHeaders: Readonly<IncomingHttpHeaders>;
+        } & PartialWithUndefined<{
+            isSignUpCookie: boolean;
+            /**
+             * Defaults to {@link MfaState.NotRequired} regardless of the request's existing cookie.
+             * Pass {@link MfaState.Pending} when the user must verify a second factor before signing
+             * in. After verification, call {@link BackendAuthClient.markMfaVerified}.
+             */
+            mfa: Readonly<SessionMfa>;
+            /**
+             * By default, a valid cookie for the same user keeps its CSRF token and session start
+             * time, unless that session has outlived `maxSessionDuration`. Set this to always start
+             * a new session instead, such as after revoking every session that started before a
+             * password change.
+             */
+            startNewSession: boolean;
+        }>
+    >): Promise<OutgoingHttpHeaders> {
+        const existingUserIdResult = startNewSession
+            ? undefined
+            : await this.extractSessionUserId({
+                  requestHeaders,
+                  isSignUpCookie,
+                  allowPendingMfa: true,
+              });
+
+        return await this.createSessionHeaders({
+            userId,
+            requestHeaders,
+            isSignUpCookie,
+            mfa,
+            existingUserIdResult:
+                existingUserIdResult?.userId === userId ? existingUserIdResult : undefined,
+        });
+    }
+
+    /**
+     * Creates the headers that sign `userId` in. Continues the session of `existingUserIdResult`
+     * (same CSRF token and session start) when given one, and starts a new session otherwise.
+     */
+    protected async createSessionHeaders({
+        userId,
+        requestHeaders,
+        isSignUpCookie,
+        mfa,
+        existingUserIdResult,
+        verifiedUser,
+    }: Readonly<{
+        verifiedUser?: DatabaseUser | undefined;
         userId: UserId;
-        requestHeaders: IncomingHttpHeaders;
+        requestHeaders: Readonly<IncomingHttpHeaders>;
         isSignUpCookie: boolean;
-    } & PartialWithUndefined<{
-        /**
-         * By default, a request that still carries a valid auth cookie keeps that cookie's CSRF
-         * token and session start time. Set this to always start a new session instead, such as
-         * after revoking every session that started before a password change.
-         */
-        startNewSession: boolean;
+        mfa: Readonly<SessionMfa>;
+        existingUserIdResult: Readonly<UserIdResult<UserId>> | undefined;
     }>): Promise<OutgoingHttpHeaders> {
+        if (!checkValidShape(mfa, sessionMfaShape)) {
+            throw new TypeError('Invalid MFA state for login.');
+        }
+
         const hasExistingOppositeCookie = !!readCookieValue({
             rawCookie: requestHeaders.cookie || '',
             resolvedCookieName: resolveCookieName({
@@ -875,20 +1011,10 @@ export class BackendAuthClient<
               )
             : undefined;
 
-        const existingUserIdResult = startNewSession
-            ? undefined
-            : await extractUserIdFromRequestHeaders<UserId>({
-                  headers: requestHeaders,
-                  jwtParams: await this.getJwtParams(),
-                  csrfHeaderNameOption: this.config.csrf,
-                  cookieName: isSignUpCookie ? AuthCookie.SignUp : AuthCookie.Auth,
-                  cookieNameSuffix: this.config.cookieNameSuffix,
-                  isDev: this.config.isDev,
-              });
-
         const cookieParams = await this.getCookieParams({
             isSignUpCookie,
             requestHeaders,
+            pendingMfa: !isMfaSatisfied[mfa.state],
         });
 
         const newCookieHeaders = existingUserIdResult
@@ -896,17 +1022,21 @@ export class BackendAuthClient<
                   userId,
                   cookieParams,
                   existingUserIdResult,
+                  mfa,
               })
-            : await this.generateFreshLoginHeaders(userId, cookieParams);
+            : await this.generateFreshLoginHeaders(userId, cookieParams, mfa);
 
-        const user = this.config.createExtraCookies
-            ? await this.getDatabaseUser({
-                  userId,
-                  assumingUser: undefined,
-                  isSignUpCookie,
-                  requestHeaders,
-              })
-            : undefined;
+        const user =
+            this.config.createExtraCookies && isMfaSatisfied[mfa.state]
+                ? verifiedUser ||
+                  (await this.getDatabaseUser({
+                      userId,
+                      sessionStartedAt: existingUserIdResult?.sessionStartedAt,
+                      assumingUser: undefined,
+                      isSignUpCookie,
+                      requestHeaders,
+                  }))
+                : undefined;
 
         return {
             ...newCookieHeaders,
@@ -914,6 +1044,7 @@ export class BackendAuthClient<
                 newCookieHeaders['set-cookie'],
                 discardOppositeCookieHeaders?.['set-cookie'],
                 await this.createExtraCookies({
+                    cookieParams,
                     requestHeaders,
                     isSignUpCookie,
                     session: user
@@ -932,6 +1063,237 @@ export class BackendAuthClient<
         };
     }
 
+    /**
+     * Use these headers once you have verified a second factor for the request's session. The
+     * session then counts as having verified `factor` just now, whether it was pending, was already
+     * verified (a step-up), or owed no second factor.
+     *
+     * Check the factor yourself against `cookieSession.userId` from the same request. An assumed
+     * user does not own the session.
+     *
+     * @returns `undefined` if the session is invalid, expired, revoked or belongs to another user.
+     */
+    public async markMfaVerified({
+        requestHeaders,
+        verifiedUserId,
+        factor,
+        isSignUpCookie = false,
+        trustDevice,
+    }: Readonly<
+        {
+            requestHeaders: Readonly<IncomingHttpHeaders>;
+            /** The account whose factor you verified. */
+            verifiedUserId: UserId;
+            factor: MfaFactor;
+        } & PartialWithUndefined<{
+            isSignUpCookie: boolean;
+            /**
+             * Also trust this browser, so that {@link BackendAuthClient.checkMfaTrust} lets its
+             * later logins skip the second factor. Throws when the config has no
+             * `mfaTrustDuration`.
+             */
+            trustDevice: boolean;
+        }>
+    >) {
+        const userIdResult = await this.extractSessionUserId({
+            requestHeaders,
+            isSignUpCookie,
+            allowPendingMfa: true,
+        });
+
+        if (!userIdResult || userIdResult.userId !== verifiedUserId) {
+            return undefined;
+        }
+
+        const verifiedAt = Date.now();
+        const verifiedUser = await this.getDatabaseUser({
+            userId: verifiedUserId,
+            sessionStartedAt: userIdResult.sessionStartedAt,
+            assumingUser: undefined,
+            isSignUpCookie,
+            requestHeaders,
+        });
+        if (!verifiedUser) {
+            return undefined;
+        }
+
+        const loginHeaders = await this.createSessionHeaders({
+            verifiedUser,
+            userId: verifiedUserId,
+            requestHeaders,
+            isSignUpCookie,
+            mfa: {
+                state: MfaState.Verified,
+                factor,
+                verifiedAt,
+            },
+            existingUserIdResult: userIdResult,
+        });
+
+        return {
+            ...loginHeaders,
+            'set-cookie': mergeHeaderValues(
+                loginHeaders['set-cookie'],
+                trustDevice
+                    ? await this.createMfaTrustCookie({
+                          trust: {
+                              userId: userIdResult.userId,
+                              factor,
+                              verifiedAt,
+                          },
+                          requestHeaders,
+                      })
+                    : undefined,
+            ),
+        };
+    }
+
+    /** Creates the cookie that makes the requesting browser trusted for `trust.userId`. */
+    protected async createMfaTrustCookie({
+        trust,
+        requestHeaders,
+    }: Readonly<{
+        trust: Readonly<MfaTrust>;
+        requestHeaders: Readonly<IncomingHttpHeaders>;
+    }>) {
+        if (!this.config.mfaTrustDuration) {
+            throw new Error('Cannot trust a device: `mfaTrustDuration` is not configured.');
+        }
+
+        const cookieParams = await this.getCookieParams({
+            isSignUpCookie: false,
+            requestHeaders,
+        });
+
+        return generateMfaTrustCookie(
+            await signMfaTrustToken(trust, {
+                ...cookieParams.jwtParams,
+                jwtDuration: this.config.mfaTrustDuration,
+            }),
+            {
+                ...cookieParams,
+                cookieDuration: this.config.mfaTrustDuration,
+            },
+        );
+    }
+
+    /**
+     * Checks whether the requesting browser may skip the second factor for `userId`, which is the
+     * case after that same user verified a second factor in it with `trustDevice` set. Call this
+     * once the user's first factor passes and give the result to
+     * {@link BackendAuthClient.createLoginHeaders} as `mfa`, falling back to
+     * {@link MfaState.Pending}.
+     *
+     * @returns The MFA status to log the user in with. It keeps the original verification time, so
+     *   a trusted login never extends the freshness window. `undefined` when the browser is not
+     *   trusted for `userId`, or when the config has no `mfaTrustDuration`.
+     */
+    public async checkMfaTrust({
+        requestHeaders,
+        userId,
+        trustRevokedAt,
+    }: Readonly<{
+        requestHeaders: Readonly<IncomingHttpHeaders>;
+        /** The user whose first factor just passed. */
+        userId: UserId;
+        /**
+         * Unix timestamp (in milliseconds) of when this user's trusted browsers were last revoked,
+         * such as their latest password or second factor change. Trust from that moment or earlier
+         * is rejected. `undefined` if they were never revoked.
+         */
+        trustRevokedAt: number | undefined;
+    }>) {
+        const token = readCookieValue({
+            rawCookie: requestHeaders.cookie || '',
+            resolvedCookieName: resolveCookieName({
+                cookieName: AuthCookie.MfaTrust,
+                cookieNameSuffix: this.config.cookieNameSuffix,
+                isDev: this.config.isDev,
+            }),
+        });
+
+        if (!token || !this.config.mfaTrustDuration) {
+            return undefined;
+        }
+
+        const mfa = await verifyMfaTrustToken({
+            token,
+            expectedUserId: userId,
+            jwtParams: await this.getJwtParams(),
+        });
+
+        const isTrusted =
+            !!mfa &&
+            (trustRevokedAt == undefined || mfa.verifiedAt > trustRevokedAt) &&
+            /**
+             * The token only expires after the trust duration it was issued under, which may be
+             * longer than the one configured now.
+             */
+            isMfaFresh({
+                mfa,
+                maxAge: this.config.mfaTrustDuration,
+            });
+
+        return isTrusted ? mfa : undefined;
+    }
+
+    /**
+     * Use these headers to make the requesting browser forget its MFA trust, so its next login owes
+     * a second factor again. Logging out does not do this. Other browsers the user trusted are
+     * unaffected: revoke those with `trustRevokedAt` in {@link BackendAuthClient.checkMfaTrust}.
+     */
+    public async clearMfaTrust({
+        requestHeaders,
+    }: Readonly<{
+        /**
+         * Passed to `generateServiceOrigin`. Only matters in dev, where cookies carry a `Domain`
+         * that the clearing cookie must match.
+         */
+        requestHeaders: Readonly<IncomingHttpHeaders>;
+    }>) {
+        return {
+            'set-cookie': [
+                clearMfaTrustCookie(
+                    await this.getCookieParams({
+                        isSignUpCookie: false,
+                        requestHeaders,
+                    }),
+                ),
+            ],
+        };
+    }
+
+    /**
+     * Same as {@link BackendAuthClient.getSecureUser} but excludes assumed users and requires a
+     * second factor verified no longer than `maxAge` ago. Use this to gate sensitive operations
+     * (changing a password, deleting an account, etc.) behind a recent verification.
+     */
+    public async requireFreshMfa({
+        requestHeaders,
+        isSignUpCookie,
+        allowUserAuthRefresh,
+        maxAge,
+    }: Readonly<
+        SessionRequest & {
+            maxAge: Readonly<AnyDuration>;
+        }
+    >) {
+        const result = await this.getSecureUser({
+            requestHeaders,
+            isSignUpCookie,
+            allowUserAuthRefresh,
+        });
+
+        return result &&
+            !result.isAssumed &&
+            isMfaFresh({
+                mfa: result.cookieSession.mfa,
+                maxAge,
+            })
+            ? result
+            : undefined;
+    }
+
     /** Combines `.getInsecureUser()` and `.getSecureUser()` into one method. */
     public async getInsecureOrSecureUser(params: {
         requestHeaders: IncomingHttpHeaders;
@@ -944,6 +1306,11 @@ export class BackendAuthClient<
         allowUserAuthRefresh: boolean;
         /** Overrides the client's already established `serviceOrigin`. */
         serviceOrigin?: string | undefined;
+        /**
+         * Passed to {@link BackendAuthClient.getSecureUser}. An insecure user is never one that
+         * still owes a second factor.
+         */
+        allowPendingMfa?: boolean | undefined;
     }): Promise<
         RequireOneOrNone<{
             secureUser: GetUserResult<DatabaseUser, UserId>;
@@ -1000,14 +1367,14 @@ export class BackendAuthClient<
             isDev: this.config.isDev,
         });
 
-        if (!userIdResult) {
+        if (!userIdResult || this.isPastMaxSessionDuration(userIdResult.sessionStartedAt)) {
             this.logForUser(
                 {
                     user: undefined,
                     userId: undefined,
                     assumedUserParams: undefined,
                 },
-                'getInsecureUser: failed to extract user ID from cookie (invalid JWT or missing cookie)',
+                'getInsecureUser: failed to extract user ID from cookie (invalid JWT, missing cookie, or second factor still owed)',
             );
             return undefined;
         }
@@ -1015,6 +1382,7 @@ export class BackendAuthClient<
         const user = await this.getDatabaseUser({
             isSignUpCookie: false,
             userId: userIdResult.userId,
+            sessionStartedAt: userIdResult.sessionStartedAt,
             assumingUser: undefined,
             requestHeaders,
         });
@@ -1043,8 +1411,8 @@ export class BackendAuthClient<
             isAssumed: false,
             cookieSession: {
                 userId: userIdResult.userId,
-                sessionStartedAt:
-                    userIdResult.sessionStartedAt ?? toTimestamp(userIdResult.jwtIssuedAt),
+                sessionStartedAt: userIdResult.sessionStartedAt,
+                mfa: userIdResult.mfa,
             },
             responseHeaders: refreshHeaders || {},
         };

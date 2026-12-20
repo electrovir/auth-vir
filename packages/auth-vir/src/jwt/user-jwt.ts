@@ -1,5 +1,6 @@
 import {checkValidShape, defineShape, optionalShape, unionShape} from 'object-shape-tester';
 import {type generateCsrfToken} from '../csrf-token.js';
+import {sessionMfaShape} from '../mfa/session-mfa.js';
 import {
     createJwt,
     type CreateJwtParams,
@@ -9,13 +10,20 @@ import {
 } from './jwt.js';
 
 /**
+ * Shape of a user id wherever a JWT carries one.
+ *
+ * @category Internal
+ */
+export const userIdShape = unionShape('', -1);
+
+/**
  * Shape definition and source of truth for {@link JwtUserData}.
  *
  * @category Internal
  */
 export const userJwtDataShape = defineShape({
     /** The id from your database of the user you're authenticating. */
-    userId: unionShape('', -1),
+    userId: userIdShape,
     /**
      * CSRF token. This can be any cryptographically secure randomized string.
      *
@@ -28,6 +36,10 @@ export const userJwtDataShape = defineShape({
      * when the JWT was issued.
      */
     sessionStartedAt: optionalShape(0, {
+        alsoUndefined: true,
+    }),
+    /** Missing on JWTs issued before MFA support, which owe no second factor. */
+    mfa: optionalShape(sessionMfaShape, {
         alsoUndefined: true,
     }),
 });

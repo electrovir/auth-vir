@@ -23,6 +23,11 @@ export enum AuthCookie {
     SignUp = 'sign-up',
     /** Used for storing the CSRF token. Not `HttpOnly` so that frontend JS can read it. */
     Csrf = 'auth-vir-csrf',
+    /**
+     * Marks a browser that a user chose to trust while verifying a second factor, so that user's
+     * later logins there can skip the second factor.
+     */
+    MfaTrust = 'auth-vir-mfa-trust',
 }
 
 /**
@@ -34,6 +39,7 @@ const isHostPrefixedCookie: Record<AuthCookie, boolean> = {
     [AuthCookie.Auth]: true,
     [AuthCookie.SignUp]: true,
     [AuthCookie.Csrf]: false,
+    [AuthCookie.MfaTrust]: true,
 };
 
 /**
@@ -53,7 +59,7 @@ function usesHostPrefix({
 
 /**
  * Resolves the full name of an auth-vir cookie: appends `cookieNameSuffix` when provided and, for
- * the auth and sign-up cookies outside of dev, prepends the `__Host-` prefix.
+ * every cookie but the CSRF cookie outside of dev, prepends the `__Host-` prefix.
  *
  * @category Internal
  * @example
@@ -124,8 +130,8 @@ export type CookieParams = {
     /**
      * The origin of the host (backend) service that cookies will be included in all requests to.
      * This should be restricted to just your host (backend) origin for security purposes. Outside
-     * of dev, this is ignored for the auth and sign-up cookies: they have no `Domain`, so browsers
-     * only send them to the exact host that set them.
+     * of dev, this is only used for the CSRF cookie: the other cookies have no `Domain`, so
+     * browsers only send them to the exact host that set them.
      *
      * @example 'https://www.example.com'
      */
@@ -264,6 +270,51 @@ export function clearAuthCookie(
         cookieConfig: {
             ...cookieConfig,
             /** Force `MAX-AGE=0` so the browser deletes the cookie. */
+            cookieDuration: undefined,
+        },
+    });
+}
+
+/**
+ * Generate the cookie that makes a browser trusted to skip the second factor.
+ *
+ * @category Internal
+ */
+export function generateMfaTrustCookie(
+    /** A token from `signMfaTrustToken`. */
+    mfaTrustToken: string,
+    cookieConfig: Readonly<
+        SelectFrom<
+            CookieParams,
+            {hostOrigin: true; isDev: true; cookieDuration: true; cookieNameSuffix: true}
+        >
+    >,
+): string {
+    return generateSetCookie({
+        cookieName: AuthCookie.MfaTrust,
+        value: mfaTrustToken,
+        httpOnly: true,
+        cookieConfig,
+    });
+}
+
+/**
+ * Generate a cookie value that will clear the MFA trust cookie, so the browser it is sent to owes a
+ * second factor again on its next login.
+ *
+ * @category Internal
+ */
+export function clearMfaTrustCookie(
+    cookieConfig: Readonly<SelectFrom<CookieParams, {hostOrigin: true; isDev: true}>> &
+        PartialWithUndefined<{cookieNameSuffix: string}>,
+) {
+    return generateSetCookie({
+        cookieName: AuthCookie.MfaTrust,
+        value: 'redacted',
+        httpOnly: true,
+        cookieConfig: {
+            ...cookieConfig,
+            /** Same `MAX-AGE=0` reasoning as {@link clearAuthCookie}. */
             cookieDuration: undefined,
         },
     });

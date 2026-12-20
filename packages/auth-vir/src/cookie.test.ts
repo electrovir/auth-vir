@@ -4,8 +4,10 @@ import {
     AuthCookie,
     clearAuthCookie,
     clearCsrfCookie,
+    clearMfaTrustCookie,
     extractCookieJwt,
     generateAuthCookie,
+    generateMfaTrustCookie,
     readCookieValue,
     resolveCookieName,
 } from './cookie.js';
@@ -95,6 +97,55 @@ describe(clearCsrfCookie.name, () => {
                 isDev: true,
             }),
             'auth-vir-csrf=redacted; Domain=my origin; Path=/; SameSite=Strict; MAX-AGE=0',
+        );
+    });
+});
+
+describe(generateMfaTrustCookie.name, () => {
+    it('generates a host-only __Host- cookie that lasts for the cookie duration', () => {
+        assert.strictEquals(
+            generateMfaTrustCookie('mock-token', {
+                hostOrigin: 'https://example.com',
+                cookieDuration: {
+                    minutes: 2,
+                },
+            }),
+            '__Host-auth-vir-mfa-trust=mock-token; HttpOnly; Path=/; SameSite=Strict; MAX-AGE=120; Secure',
+        );
+    });
+    it('uses the cookie name suffix', () => {
+        assert.startsWith(
+            generateMfaTrustCookie('mock-token', {
+                hostOrigin: 'https://example.com',
+                cookieDuration: {
+                    minutes: 2,
+                },
+                cookieNameSuffix: 'staging',
+            }),
+            '__Host-auth-vir-mfa-trust-staging=mock-token;',
+        );
+    });
+});
+
+describe(clearMfaTrustCookie.name, () => {
+    it('clears a host-only __Host- cookie outside of dev', () => {
+        assert.strictEquals(
+            clearMfaTrustCookie({
+                hostOrigin: 'https://example.com',
+            }),
+            '__Host-auth-vir-mfa-trust=redacted; HttpOnly; Path=/; SameSite=Strict; MAX-AGE=0; Secure',
+        );
+    });
+    it('expires the cookie even when given a cookie duration', async () => {
+        const {cookieParams} = await getCookieParams();
+
+        assert.strictEquals(
+            clearMfaTrustCookie({
+                ...cookieParams,
+                hostOrigin: 'https://example.com',
+                isDev: true,
+            }),
+            'auth-vir-mfa-trust=redacted; Domain=example.com; HttpOnly; Path=/; SameSite=Strict; MAX-AGE=0',
         );
     });
 });

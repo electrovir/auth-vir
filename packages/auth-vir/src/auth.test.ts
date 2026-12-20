@@ -3,14 +3,15 @@
 import {assert, assertWrap} from '@augment-vir/assert';
 import {omitObjectKeys} from '@augment-vir/common';
 import {describe, it} from '@augment-vir/test';
+import {type AnyDuration} from 'date-vir';
 import {
     extractUserIdFromRequestHeaders,
     generateLogoutHeaders,
     generateSuccessfulLoginHeaders,
     insecureExtractUserIdFromCookieAlone,
 } from './auth.js';
-import {AuthCookie, resolveCookieName} from './cookie.js';
-import {getCurrentCsrfToken, resolveCsrfHeaderName} from './csrf-token.js';
+import {AuthCookie, generateAuthCookie, resolveCookieName} from './cookie.js';
+import {generateCsrfToken, getCurrentCsrfToken, resolveCsrfHeaderName} from './csrf-token.js';
 import {
     clearCsrfCookieInBrowser,
     setCookiesToRequestCookie,
@@ -18,6 +19,8 @@ import {
 } from './csrf-token.mock.js';
 import {generateNewJwtKeys, parseJwtKeys} from './jwt/jwt-keys.js';
 import {mockJwtParams} from './jwt/jwt.mock.js';
+import {MfaFactor} from './mfa/mfa-factor.js';
+import {MfaState, type SessionMfa} from './mfa/session-mfa.js';
 
 const testCsrfOption = {
     csrfHeaderPrefix: 'test',
@@ -59,7 +62,131 @@ async function setupHeaders() {
     };
 }
 
+const pendingMfa = {
+    state: MfaState.Pending,
+} as const satisfies SessionMfa;
+
+const verifiedMfa = {
+    state: MfaState.Verified,
+    factor: MfaFactor.Totp,
+    verifiedAt: 1_700_000_000_000,
+} as const satisfies SessionMfa;
+
+/** Request headers for a session whose auth cookie carries the given MFA status. */
+async function setupMfaHeaders(
+    mfa: Readonly<SessionMfa>,
+    jwtDuration: Readonly<AnyDuration> = mockJwtParams.jwtDuration,
+) {
+    const jwtParams = {
+        ...mockJwtParams,
+        jwtDuration,
+        jwtKeys: await parseJwtKeys(await generateNewJwtKeys()),
+    };
+    const csrfToken = generateCsrfToken();
+
+    return {
+        jwtParams,
+        headers: {
+            cookie: setCookiesToRequestCookie([
+                await generateAuthCookie(
+                    {
+                        userId: mockUserId,
+                        csrfToken,
+                        mfa,
+                    },
+                    {
+                        cookieDuration: {
+                            days: 20,
+                        },
+                        hostOrigin: 'https://www.example.com',
+                        jwtParams,
+                    },
+                ),
+            ]),
+            [testCsrfHeaderName]: csrfToken,
+        },
+    };
+}
+
 describe(extractUserIdFromRequestHeaders.name, () => {
+    it('reports that a session without an MFA status owes no second factor', async () => {
+        const {headers, jwtParams} = await setupHeaders();
+
+        assert.deepEquals(
+            (
+                await extractUserIdFromRequestHeaders({
+                    headers,
+                    jwtParams,
+                    csrfHeaderNameOption: testCsrfOption,
+                    cookieName: AuthCookie.Auth,
+                    isDev: false,
+                })
+            )?.mfa,
+            {
+                state: MfaState.NotRequired,
+            },
+        );
+    });
+    it('returns the MFA status of a verified session', async () => {
+        const {headers, jwtParams} = await setupMfaHeaders(verifiedMfa);
+
+        assert.deepEquals(
+            (
+                await extractUserIdFromRequestHeaders({
+                    headers,
+                    jwtParams,
+                    csrfHeaderNameOption: testCsrfOption,
+                    cookieName: AuthCookie.Auth,
+                    isDev: false,
+                })
+            )?.mfa,
+            verifiedMfa,
+        );
+    });
+    it('only returns a session that still owes a second factor when allowed', async () => {
+        const {headers, jwtParams} = await setupMfaHeaders(pendingMfa);
+
+        assert.deepEquals(
+            await Promise.all(
+                [
+                    undefined,
+                    false,
+                    true,
+                ].map(async (allowPendingMfa) => {
+                    return (
+                        await extractUserIdFromRequestHeaders({
+                            headers,
+                            jwtParams,
+                            csrfHeaderNameOption: testCsrfOption,
+                            cookieName: AuthCookie.Auth,
+                            isDev: false,
+                            allowPendingMfa,
+                        })
+                    )?.mfa;
+                }),
+            ),
+            [
+                undefined,
+                undefined,
+                pendingMfa,
+            ],
+        );
+    });
+    it('rejects an expired pending session even within the normal clock tolerance', async () => {
+        const {headers, jwtParams} = await setupMfaHeaders(pendingMfa, {
+            minutes: -1,
+        });
+        assert.isUndefined(
+            await extractUserIdFromRequestHeaders({
+                headers,
+                jwtParams,
+                csrfHeaderNameOption: testCsrfOption,
+                cookieName: AuthCookie.Auth,
+                isDev: false,
+                allowPendingMfa: true,
+            }),
+        );
+    });
     it('works on valid auth', async () => {
         const {headers, jwtParams} = await setupHeaders();
 
@@ -246,6 +373,33 @@ describe(extractUserIdFromRequestHeaders.name, () => {
 });
 
 describe(insecureExtractUserIdFromCookieAlone.name, () => {
+    it('returns the MFA status of a verified session', async () => {
+        const {headers, jwtParams} = await setupMfaHeaders(verifiedMfa);
+
+        assert.deepEquals(
+            (
+                await insecureExtractUserIdFromCookieAlone({
+                    headers,
+                    jwtParams,
+                    cookieName: AuthCookie.Auth,
+                    isDev: false,
+                })
+            )?.mfa,
+            verifiedMfa,
+        );
+    });
+    it('rejects a session that still owes a second factor', async () => {
+        const {headers, jwtParams} = await setupMfaHeaders(pendingMfa);
+
+        assert.isUndefined(
+            await insecureExtractUserIdFromCookieAlone({
+                headers,
+                jwtParams,
+                cookieName: AuthCookie.Auth,
+                isDev: false,
+            }),
+        );
+    });
     it('rejects missing cookie', async () => {
         const {headers, jwtParams} = await setupHeaders();
 
