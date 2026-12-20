@@ -9,15 +9,11 @@ const csrfOption: CsrfHeaderNameOption = {
     csrfHeaderPrefix: 'my-app',
 };
 
-/** Call this when the user logs in for the first time this session. */
+/** A pending login also has a CSRF cookie. Let the server decide whether the user is signed in. */
 export async function sendLoginRequest(
     userLoginData: {username: string; password: string},
     loginUrl: string,
 ) {
-    if (getCurrentCsrfToken()) {
-        throw new Error('Already logged in.');
-    }
-
     const response = await fetch(loginUrl, {
         method: 'post',
         body: JSON.stringify(userLoginData),

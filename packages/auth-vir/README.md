@@ -19,6 +19,8 @@ npm i auth-vir
 
 For the easiest usage, construct and use `BackendAuthClient` on your server and `FrontendAuthClient` in your frontend.
 
+`BackendAuthClient` also tracks [multi-factor authentication](#multi-factor-authentication) for each session.
+
 ## Password hashing
 
 -   Hash a user created password:
@@ -57,20 +59,20 @@ On Node.js 24.7 or later, these run Node's built-in `argon2` on a worker thread 
 
 Use this on your host / server / backend to authenticate client / frontend requests.
 
-1. Expose the [`AuthHeaderName.CsrfToken`](https://electrovir.github.io/auth-vir/variables/AuthHeaderName.html) (or just `'csrf-token'`) header via CORS headers with either of the following options:
-    1. Set `customHeaders: [AuthHeaderName.CsrfToken]` in `implementApi` from [`@rest-vir/host`](https://www.npmjs.com/package/@rest-vir/host).
-    2. Set the header `Access-Control-Allow-Headers` to (at least) `AuthHeaderName.CsrfToken`.
+1. Configure the same CSRF options on the client and server. For cross-origin requests, include the header name returned by `resolveCsrfHeaderName(csrfOption)` in `Access-Control-Allow-Headers`.
 2. Set the `Access-Control-Allow-Origin` header (it cannot be `*`) and properly implement CORS headers and responses.
 3. Generate JWT signing and encryption keys with one of the following:
     - Run `npx auth-vir`: the generated keys will be printed to your console.
     - Run [`await generateNewJwtKeys()`](https://electrovir.github.io/auth-vir/functions/generateNewJwtKeys.html) (imported from this package) in your code.
 4. Securely store the generated keys in a secret place. Do not commit them. They should not be shared with anyone or any other host, client, or service.
-5. In your application code, load the string keys from step 1 into [`parseJwtKeys`](https://electrovir.github.io/auth-vir/functions/parseUserJwt.html): `await parseJwtKeys(stringKeys)`.
-6. Use the output of [`parseJwtKeys`](https://electrovir.github.io/auth-vir/functions/parseUserJwt.html) in all auth functionality:
+5. In your application code, load the string keys from step 3 into [`parseJwtKeys`](https://electrovir.github.io/auth-vir/functions/parseJwtKeys.html): `await parseJwtKeys(stringKeys)`.
+6. Use the output of [`parseJwtKeys`](https://electrovir.github.io/auth-vir/functions/parseJwtKeys.html) in all auth functionality:
     - [`generateSuccessfulLoginHeaders`](https://electrovir.github.io/auth-vir/functions/generateSuccessfulLoginHeaders.html): after a user successfully logs in, run this function and attach the output headers to the `Response` object.
     - [`extractUserIdFromRequestHeaders`](https://electrovir.github.io/auth-vir/functions/extractUserIdFromRequestHeaders.html): to verify an authenticated user `Request` object (make sure to properly attach all auth in the client by following the below [Client / frontend side](#client--frontend-side) guide).
 
-Here's a full example of how to use all host / server / backend side auth functionality:
+The following example signs users in immediately after sign-up. If your app requires email verification, check the account's verification status in your database before granting access. `isSignUpCookie` selects a cookie name. The signed session carries no proof of email verification.
+
+The example uses a password alone. For a second factor, use [multi-factor authentication](#multi-factor-authentication).
 
 <!-- example-link: ./src/examples/full-backend.example.ts -->
 
@@ -271,6 +273,100 @@ async function createUserInDatabase(
 }
 ```
 
+#### Multi-factor authentication
+
+Upgrade every backend that accepts these cookies before enabling MFA. Older versions treat pending logins as signed in.
+
+`createLoginHeaders` defaults to `MfaState.NotRequired` when you omit `mfa`. On every login path that requires a second factor, pass `mfa: {state: MfaState.Pending}` until the user verifies it or you confirm browser trust.
+
+For users enrolled in TOTP, check the password first. Then pass the user's ID and the time you last revoked their trusted browsers (`trustRevokedAt` in Unix milliseconds, or `undefined` if never revoked) to `startLogin`. Send its headers with the response. If `needsMfa` is true, prompt for a code and send it in a new request with the session cookie and CSRF header.
+
+Your backend supplies `verifySubmittedTotp` to rate-limit attempts and check the submitted code for the user identified by the session. Send the headers returned by `finishLogin` on success. Only offer to trust the browser when you have configured `mfaTrustDuration` on the client. Use `pendingMfaDuration` to limit how long a login can wait for a code.
+
+<!-- example-link: ./src/examples/mfa-backend.example.ts -->
+
+```TypeScript
+import {type MaybePromise} from '@augment-vir/common';
+import {type IncomingHttpHeaders} from 'node:http';
+import {type BackendAuthClient, MfaFactor, MfaState} from 'auth-vir';
+
+type LoginUser = {id: string | number};
+
+type LoginRequest<User extends LoginUser> = Readonly<{
+    client: Pick<
+        BackendAuthClient<User, User['id']>,
+        'checkMfaTrust' | 'createLoginHeaders' | 'getSecureUser' | 'markMfaVerified'
+    >;
+    requestHeaders: Readonly<IncomingHttpHeaders>;
+}>;
+
+/** Call after checking the password for a user enrolled in TOTP. */
+export async function startLogin<User extends LoginUser>({
+    client,
+    requestHeaders,
+    userId,
+    trustRevokedAt,
+}: LoginRequest<User> &
+    Readonly<{
+        userId: User['id'];
+        trustRevokedAt: number | undefined;
+    }>) {
+    const trusted = await client.checkMfaTrust({
+        requestHeaders,
+        userId,
+        trustRevokedAt,
+    });
+
+    return {
+        needsMfa: !trusted,
+        responseHeaders: await client.createLoginHeaders({
+            requestHeaders,
+            userId,
+            startNewSession: true,
+            mfa: trusted ?? {
+                state: MfaState.Pending,
+            },
+        }),
+    };
+}
+
+/** Only the verification endpoint accepts a pending session. */
+export async function finishLogin<User extends LoginUser>({
+    client,
+    requestHeaders,
+    verifySubmittedTotp,
+    trustDevice,
+}: LoginRequest<User> &
+    Readonly<{
+        verifySubmittedTotp: (userId: User['id']) => MaybePromise<boolean>;
+        trustDevice: boolean;
+    }>) {
+    const session = await client.getSecureUser({
+        requestHeaders,
+        allowPendingMfa: true,
+    });
+
+    if (session?.cookieSession.mfa.state !== MfaState.Pending) {
+        throw new Error('No pending login.');
+    } else if (!(await verifySubmittedTotp(session.cookieSession.userId))) {
+        throw new Error('Invalid code.');
+    }
+
+    const responseHeaders = await client.markMfaVerified({
+        requestHeaders,
+        verifiedUserId: session.cookieSession.userId,
+        factor: MfaFactor.Totp,
+        trustDevice,
+    });
+    if (!responseHeaders) {
+        throw new Error('Sign in again.');
+    }
+    return responseHeaders;
+}
+```
+
+Use `getSecureUser({requestHeaders})` on protected endpoints. To revoke existing sessions, reject older `sessionStartedAt` values in `getUserFromDatabase`. Pass the revocation time to `checkMfaTrust` as well to revoke browser trust. For sensitive operations, use `requireFreshMfa` to require a recent verification. See [MFA-DESIGN.md](https://github.com/electrovir/auth-vir/blob/dev/packages/auth-vir/MFA-DESIGN.md) for rollout instructions and other login flows.
+
 #### SAML sign-in
 
 Verify `SAMLResponse` messages from an enterprise SAML identity provider (for example ADFS, Entra ID, or Okta), including IdP-initiated sign-in. These are imported from `auth-vir/dist/saml/index.js`, separate from the browser friendly main entry point. See the TSDoc comments on each export for full details.
@@ -333,8 +429,8 @@ if (!result.success) {
 Use this on your client / frontend for storing and sending session authorization.
 
 1. Send a login fetch request to your host / server / backend with `{credentials: 'include'}` set on the request.
-2. Pass the `Response` from step 1 into [`handleAuthResponse`](https://electrovir.github.io/auth-vir/functions/handleAuthResponse.html).
-3. In all subsequent fetch requests to the host / server / backend, set `{credentials: 'include'}` and include `{headers: {[AuthHeaderName.CsrfToken]: (await getCurrentCsrfToken()).csrfToken}}`.
+2. Read the login response to decide whether to prompt for a second factor. The browser stores a CSRF cookie even for a pending login.
+3. Send subsequent requests with `credentials: 'include'`. When `getCurrentCsrfToken()` returns a string, send it as the header named by `resolveCsrfHeaderName(csrfOption)`.
 
 Here's a full example of how to use all the client / frontend side auth functionality:
 
@@ -352,15 +448,11 @@ const csrfOption: CsrfHeaderNameOption = {
     csrfHeaderPrefix: 'my-app',
 };
 
-/** Call this when the user logs in for the first time this session. */
+/** A pending login also has a CSRF cookie. Let the server decide whether the user is signed in. */
 export async function sendLoginRequest(
     userLoginData: {username: string; password: string},
     loginUrl: string,
 ) {
-    if (getCurrentCsrfToken()) {
-        throw new Error('Already logged in.');
-    }
-
     const response = await fetch(loginUrl, {
         method: 'post',
         body: JSON.stringify(userLoginData),
@@ -415,8 +507,6 @@ export async function logout(logoutUrl: string) {
 
 All of these configurations must be set for the auth exports in this package to function properly:
 
--   Expose the [`AuthHeaderName.CsrfToken`](https://electrovir.github.io/auth-vir/variables/AuthHeaderName.html) (or just `'csrf-token'`) header via CORS headers with either of the following options:
-    1.  Set `customHeaders: [AuthHeaderName.CsrfToken]` in `implementApi` from [`@rest-vir/host`](https://www.npmjs.com/package/@rest-vir/host).
-    2.  Set the header `Access-Control-Allow-Headers` to (at least) `AuthHeaderName.CsrfToken`.
+-   Configure the CSRF header as described in [Host / server / backend side](#host--server--backend-side).
 -   Set `credentials: include` in all fetch requests on the client that need to use or set the auth cookie.
 -   Server CORS should set `Access-Control-Allow-Origin` (it cannot be `*`).
